@@ -24,6 +24,7 @@ import copy
 import csv
 import datetime as dt
 import html
+import http.server
 import ipaddress
 import json
 import math
@@ -37,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1630,6 +1632,69 @@ def copy_file_atomic(source: Path, target: Path) -> None:
             pass
 
 
+class _LoopbackProviderServer:
+    """Serve provider YAML briefly on 127.0.0.1 so Service Mode Mihomo can hot-reload."""
+
+    ALLOWED_FILES = frozenset({"cloudflare_active.yaml", "cloudflare_discovery.yaml"})
+
+    def __init__(self, directory: Path, port: int = 17891) -> None:
+        self.directory = directory
+        self.port = int(port)
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_LoopbackProviderServer":
+        if self.port <= 0:
+            return self
+        root = self.directory
+        allowed = self.ALLOWED_FILES
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                name = urllib.parse.urlparse(self.path).path.lstrip("/")
+                target = root / name
+                if name not in allowed or not target.is_file():
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = target.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/yaml; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        try:
+            self._server = http.server.ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self._server.daemon_threads = True
+            self._thread = threading.Thread(
+                target=self._server.serve_forever,
+                kwargs={"poll_interval": 0.05},
+                daemon=True,
+            )
+            self._thread.start()
+        except OSError:
+            self._server = None
+            self._thread = None
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._server is not None:
+            try:
+                self._server.shutdown()
+                self._server.server_close()
+            except OSError:
+                pass
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+
 def update_provider_safely(
     api: "MihomoAPI",
     provider_name: str,
@@ -1653,63 +1718,65 @@ def update_provider_safely(
         copy_file_atomic(path, backup_path)
 
     expected_names = {f"{prefix} | {ip}" for ip in ips}
-    try:
-        write_provider(path, template, ips, prefix)
-        _update_provider_and_wait(
-            api,
-            provider_name,
-            group_name,
-            expected_names,
-            provider_timeout,
-            poll_interval_seconds,
-            clock=clock_fn,
-            sleeper=sleeper,
-            timeout_observer=timeout_observer,
-        )
-        copy_file_atomic(path, backup_path)
-    except Exception as exc:
-        confirmation_timed_out = caused_by_confirmation_timeout(exc)
-        rollback_error = ""
-        if backup_path.is_file():
-            try:
-                rollback_ips = read_provider_ips(backup_path)
-                rollback_names = {f"{prefix} | {ip}" for ip in rollback_ips}
-                if not rollback_names:
-                    raise RuntimeError("last-good provider 中没有有效节点")
-                copy_file_atomic(backup_path, path)
-                _update_provider_and_wait(
-                    api,
-                    provider_name,
-                    group_name,
-                    rollback_names,
-                    provider_timeout,
-                    poll_interval_seconds,
-                    clock=clock_fn,
-                    sleeper=sleeper,
-                    timeout_observer=timeout_observer,
-                )
-            except Exception as rollback_exc:
-                confirmation_timed_out = (
-                    confirmation_timed_out
-                    or caused_by_confirmation_timeout(rollback_exc)
-                )
-                rollback_error = f"；回滚也失败：{rollback_exc}"
-        elif had_previous:
-            rollback_error = "；没有可用的 last-good provider"
-        else:
-            try:
-                path.unlink(missing_ok=True)
-            except OSError as cleanup_exc:
-                rollback_error = f"；清理未验证 provider 也失败：{cleanup_exc}"
-        error_type = (
-            MihomoConfirmationTimeout
-            if confirmation_timed_out
-            else RuntimeError
-        )
-        raise error_type(
-            f"provider {provider_name} 更新验证失败，已尝试恢复上一版本："
-            f"{exc}{rollback_error}"
-        ) from exc
+    serve_port = 17891 if isinstance(api, MihomoAPI) else 0
+    with _LoopbackProviderServer(path.parent, port=serve_port):
+        try:
+            write_provider(path, template, ips, prefix)
+            _update_provider_and_wait(
+                api,
+                provider_name,
+                group_name,
+                expected_names,
+                provider_timeout,
+                poll_interval_seconds,
+                clock=clock_fn,
+                sleeper=sleeper,
+                timeout_observer=timeout_observer,
+            )
+            copy_file_atomic(path, backup_path)
+        except Exception as exc:
+            confirmation_timed_out = caused_by_confirmation_timeout(exc)
+            rollback_error = ""
+            if backup_path.is_file():
+                try:
+                    rollback_ips = read_provider_ips(backup_path)
+                    rollback_names = {f"{prefix} | {ip}" for ip in rollback_ips}
+                    if not rollback_names:
+                        raise RuntimeError("last-good provider 中没有有效节点")
+                    copy_file_atomic(backup_path, path)
+                    _update_provider_and_wait(
+                        api,
+                        provider_name,
+                        group_name,
+                        rollback_names,
+                        provider_timeout,
+                        poll_interval_seconds,
+                        clock=clock_fn,
+                        sleeper=sleeper,
+                        timeout_observer=timeout_observer,
+                    )
+                except Exception as rollback_exc:
+                    confirmation_timed_out = (
+                        confirmation_timed_out
+                        or caused_by_confirmation_timeout(rollback_exc)
+                    )
+                    rollback_error = f"；回滚也失败：{rollback_exc}"
+            elif had_previous:
+                rollback_error = "；没有可用的 last-good provider"
+            else:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError as cleanup_exc:
+                    rollback_error = f"；清理未验证 provider 也失败：{cleanup_exc}"
+            error_type = (
+                MihomoConfirmationTimeout
+                if confirmation_timed_out
+                else RuntimeError
+            )
+            raise error_type(
+                f"provider {provider_name} 更新验证失败，已尝试恢复上一版本："
+                f"{exc}{rollback_error}"
+            ) from exc
 
 
 def read_provider_ips(path: Path) -> list[str]:
@@ -1748,11 +1815,121 @@ class MihomoAPIPermanentError(RuntimeError):
     """An HTTP or response error that should fail without retrying."""
 
 
+def _find_verge_mihomo_pipe() -> str | None:
+    if os.name != "nt":
+        return None
+    # Prefer the explicit external-controller-pipe configured by Clash Verge.
+    for cfg_name in ("clash-verge.yaml", "config.yaml"):
+        cfg_path = VERGE_HOME / cfg_name
+        if not cfg_path.is_file():
+            continue
+        try:
+            for line in cfg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("external-controller-pipe:"):
+                    candidate = line.split(":", 1)[1].strip().strip("'\"")
+                    if candidate:
+                        base = os.path.basename(candidate)
+                        try:
+                            if base in os.listdir("\\\\.\\pipe\\"):
+                                return candidate
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+    try:
+        pipes = sorted(
+            n for n in os.listdir("\\\\.\\pipe\\") if n.lower().startswith("verge-mihomo")
+        )
+    except OSError:
+        return None
+    return f"\\\\.\\pipe\\{pipes[0]}" if pipes else None
+
+
+def _read_http_response_from_pipe(stream: Any) -> tuple[int, bytes]:
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = stream.read(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    head_bytes, _, rest = bytes(buf).partition(b"\r\n\r\n")
+    head = head_bytes.decode("latin-1", "replace")
+    lines = head.splitlines()
+    if not lines:
+        raise MihomoAPITransientError("Mihomo 命名管道返回空响应")
+    parts = lines[0].split()
+    try:
+        status_code = int(parts[1]) if len(parts) >= 2 else 0
+    except ValueError:
+        status_code = 0
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    if headers.get("transfer-encoding", "").lower() == "chunked":
+        data = bytearray(rest)
+        out = bytearray()
+        pos = 0
+        while True:
+            while b"\r\n" not in data[pos:]:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            nl = data.find(b"\r\n", pos)
+            if nl < 0:
+                break
+            size_tok = data[pos:nl].split(b";")[0]
+            try:
+                size = int(size_tok, 16)
+            except ValueError:
+                break
+            pos = nl + 2
+            if size == 0:
+                break
+            while len(data) - pos < size + 2:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                data.extend(chunk)
+            out.extend(data[pos : pos + size])
+            pos += size + 2
+        body = bytes(out)
+    elif "content-length" in headers:
+        need = int(headers["content-length"])
+        data = bytearray(rest)
+        while len(data) < need:
+            chunk = stream.read(min(65536, need - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        body = bytes(data[:need])
+    else:
+        data = bytearray(rest)
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            data.extend(chunk)
+        body = bytes(data)
+    return status_code, body
+
+
 class MihomoAPI:
     def __init__(self, base_url: str, secret: str, timeout: float = 20.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.secret = secret
         self.timeout = timeout
+        self._pipe_path: str | None = None
+        if self.base_url.lower().startswith("pipe://"):
+            raw_pipe = self.base_url[7:].lstrip("/")
+            if raw_pipe.lower() in ("", "auto"):
+                self._pipe_path = None
+            elif raw_pipe.startswith("\\\\.\\pipe\\"):
+                self._pipe_path = raw_pipe
+            else:
+                self._pipe_path = f"\\\\.\\pipe\\{raw_pipe}"
         # Build a dedicated opener that bypasses any system or environment proxy
         # so control-plane calls to 127.0.0.1 are never routed through the proxy
         # chain that this tool is actively switching. load_official_ranges()
@@ -1765,6 +1942,59 @@ class MihomoAPI:
     def quote(value: str) -> str:
         return urllib.parse.quote(value, safe="")
 
+    def _pipe_request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> Any:
+        pipe_path = self._pipe_path or _find_verge_mihomo_pipe()
+        if not pipe_path:
+            raise MihomoAPITransientError("未找到可用的 Mihomo 命名管道")
+        payload = b""
+        headers = (
+            f"{method} {path} HTTP/1.1\r\n"
+            f"Host: localhost\r\n"
+            f"Accept: application/json\r\n"
+        )
+        if self.secret:
+            headers += f"Authorization: Bearer {self.secret}\r\n"
+        if body is not None:
+            payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers += (
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+            )
+        headers += "Connection: close\r\n\r\n"
+        request_timeout = self.timeout if timeout is None else max(
+            0.001, min(self.timeout, float(timeout))
+        )
+        deadline = time.monotonic() + request_timeout
+        last_err: Exception | None = None
+        while True:
+            try:
+                with open(pipe_path, "r+b", buffering=0) as stream:
+                    stream.write(headers.encode("utf-8") + payload)
+                    status_code, raw = _read_http_response_from_pipe(stream)
+                break
+            except OSError as exc:
+                last_err = exc
+                if getattr(exc, "winerror", None) == 231 and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                    continue
+                raise MihomoAPITransientError(
+                    f"Mihomo 命名管道 {method} {path} 连接失败: {exc}"
+                ) from exc
+        if status_code >= 400:
+            detail = raw.decode("utf-8", errors="replace")
+            raise MihomoAPIPermanentError(
+                f"Mihomo API {method} {path} 返回 HTTP {status_code}: {detail}"
+            )
+        if not raw:
+            return None
+        return json.loads(raw.decode("utf-8"))
+
     def request(
         self,
         method: str,
@@ -1772,6 +2002,8 @@ class MihomoAPI:
         body: dict[str, Any] | None = None,
         timeout: float | None = None,
     ) -> Any:
+        if self.base_url.lower().startswith("pipe://"):
+            return self._pipe_request(method, path, body=body, timeout=timeout)
         url = self.base_url + path
         data = None
         headers = {"Accept": "application/json"}
@@ -1795,11 +2027,15 @@ class MihomoAPI:
             raise MihomoAPIPermanentError(
                 f"Mihomo API {method} {path} 返回 HTTP {exc.code}: {detail}"
             ) from exc
-        except urllib.error.URLError as exc:
-            raise MihomoAPITransientError(
-                f"无法连接 Mihomo API {self.base_url}: {exc.reason}"
-            ) from exc
-        except (OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            # Clash Verge Rev disables the TCP controller by default and exposes
+            # a Windows named pipe instead. Fall back transparently on loopback.
+            if os.name == "nt" and _find_verge_mihomo_pipe():
+                return self._pipe_request(method, path, body=body, timeout=timeout)
+            if isinstance(exc, urllib.error.URLError):
+                raise MihomoAPITransientError(
+                    f"无法连接 Mihomo API {self.base_url}: {exc.reason}"
+                ) from exc
             raise MihomoAPITransientError(
                 f"Mihomo API {method} {path} 连接失败: {exc}"
             ) from exc
@@ -2215,6 +2451,15 @@ def wait_for_group_members(
     last_timeout_recorded = False
     first_attempt = True
 
+    managed_prefixes = {
+        n.split(" | ", 1)[0] + " | " for n in expected_names if " | " in n
+    }
+
+    def _scope_names(names: set[str]) -> set[str]:
+        if not managed_prefixes:
+            return names
+        return {n for n in names if any(n.startswith(p) for p in managed_prefixes)}
+
     while True:
         remaining = deadline - float(clock_fn())
         if remaining <= 0 and not (first_attempt and timeout == 0):
@@ -2225,8 +2470,9 @@ def wait_for_group_members(
                     f"最后错误 {type(last_error).__name__}: {last_error}"
                 )
             else:
-                missing = expected_names.difference(loaded_names)
-                unexpected = loaded_names.difference(expected_names)
+                scoped = _scope_names(loaded_names)
+                missing = expected_names.difference(scoped)
+                unexpected = scoped.difference(expected_names)
                 detail = f"缺少 {len(missing)} 个，多出 {len(unexpected)} 个"
             raise MihomoConfirmationTimeout(
                 f"Mihomo 组 {group} 成员不一致：{detail}"
@@ -2238,7 +2484,7 @@ def wait_for_group_members(
             }
             last_error = None
             last_timeout_recorded = False
-            if loaded_names == expected_names:
+            if _scope_names(loaded_names) == expected_names:
                 return group_info
         except Exception as exc:
             if not _is_transient_poll_error(exc):
@@ -2258,8 +2504,9 @@ def wait_for_group_members(
                     f"最后错误 {type(last_error).__name__}: {last_error}"
                 )
             else:
-                missing = expected_names.difference(loaded_names)
-                unexpected = loaded_names.difference(expected_names)
+                scoped = _scope_names(loaded_names)
+                missing = expected_names.difference(scoped)
+                unexpected = scoped.difference(expected_names)
                 detail = f"缺少 {len(missing)} 个，多出 {len(unexpected)} 个"
             raise MihomoConfirmationTimeout(
                 f"Mihomo 组 {group} 成员不一致：{detail}"
@@ -3148,8 +3395,15 @@ def speed_test(
 ) -> dict[str, Any]:
     requested_bytes = max(1, int(byte_count))
     nonce = f"{int(time.time() * 1000)}-{random.randrange(1_000_000)}"
-    sep = "&" if "?" in base_url else "?"
-    url = f"{base_url}{sep}bytes={requested_bytes}&cfdyn={nonce}"
+    static_path = urllib.parse.urlsplit(base_url).path.casefold()
+    is_static_benchmark = static_path.endswith((".bin", ".dat", ".test"))
+    if is_static_benchmark:
+        # Static benchmark hosts such as Hetzner reject unexpected query strings
+        # by resetting the TLS connection; keep the URL clean and cap via Range.
+        url = base_url
+    else:
+        sep = "&" if "?" in base_url else "?"
+        url = f"{base_url}{sep}bytes={requested_bytes}&cfdyn={nonce}"
     fmt = (
         '{"http_code":%{http_code},'
         '"time_starttransfer":%{time_starttransfer},'
@@ -3170,9 +3424,8 @@ def speed_test(
     # Generated endpoints such as Cloudflare's ``/__down`` honor ``?bytes=``.
     # Static benchmark files ignore that query parameter, so cap them with an
     # HTTP range to keep a five-stream 3 MB quick test at 3 MB total.
-    static_path = urllib.parse.urlsplit(base_url).path.casefold()
-    if static_path.endswith((".bin", ".dat", ".test")):
-        cmd.extend(["--range", f"0-{requested_bytes - 1}"])
+    if is_static_benchmark:
+        cmd.extend(["-H", "Cache-Control: no-cache", "--range", f"0-{requested_bytes - 1}"])
     cmd.extend(
         [
             "--output",
